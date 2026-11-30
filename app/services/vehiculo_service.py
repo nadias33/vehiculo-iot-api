@@ -5,6 +5,7 @@ from app.database import DatabaseManager
 from app.repositories.iot_repository import IoTRepository
 from app.websocket.websocket_manager import ws_manager
 
+
 class VehiculoService:
     def __init__(self):
         self.repo = IoTRepository()
@@ -14,44 +15,44 @@ class VehiculoService:
     def obtener_historial_reciente(self, id_vehiculo: int, limite: int = 10):
         """Consulta sp_obtener_historial y devuelve como máximo 10 registros."""
         todos = self.repo.sp_obtener_historial(id_vehiculo)
-        # Los SP ya vienen ordenados DESC por fecha_hora
-        return todos[:limite]
+        return (todos or [])[:limite]
 
     async def ejecutar_movimiento_individual(self, id_vehiculo: int, id_comando: int, origen: str):
         """Regla de negocio: Transacción atómica estado + historial y notificación WebSocket."""
-        # Validar vehículo
         vehiculo = self.repo.sp_obtener_vehiculo(id_vehiculo)
         if not vehiculo or not vehiculo.get("activo"):
             raise HTTPException(status_code=404, detail="Vehículo no encontrado o inactivo")
 
-        # Validar comando perteneciente a este vehículo
-        comandos = self.repo.sp_obtener_comandos_vehiculo(id_vehiculo)
-        comando_valido = next((c for c in comandos if c["id_comando"] == id_comando and c["activo"]), None)
+        comandos = self.repo.sp_obtener_comandos_vehiculo(id_vehiculo) or []
+        comando_valido = next((c for c in comandos if c.get("id_comando") == id_comando and c.get("activo")), None)
+        if not comando_valido:
+            comando_valido = next((c for c in comandos if c.get("codigo") == id_comando and c.get("activo")), None)
         if not comando_valido:
             raise HTTPException(status_code=400, detail="Comando inválido o no pertenece a este vehículo")
 
-        # Transacción atómica directa en RDS
+        real_id_comando = comando_valido["id_comando"]
+        origen_seguro = str(origen or "WEB_CONTROL")[:30]
+
         with DatabaseManager.get_connection() as conn:
             try:
                 with conn.cursor() as cursor:
-                    # 1. Actualizar estado
-                    cursor.callproc("sp_actualizar_estado", (id_vehiculo, id_comando, True))
-                    # 2. Registrar historial
-                    cursor.callproc("sp_registrar_historial", (id_vehiculo, id_comando, origen))
+                    cursor.callproc("sp_actualizar_estado", (id_vehiculo, real_id_comando, True))
+                    DatabaseManager.drain_cursor(cursor)
+                    cursor.callproc("sp_registrar_historial", (id_vehiculo, real_id_comando, origen_seguro))
+                    DatabaseManager.drain_cursor(cursor)
                 conn.commit()
             except Exception as e:
                 conn.rollback()
                 raise HTTPException(status_code=500, detail=f"Error en la transacción: {str(e)}")
 
-        # Notificar por WebSocket a todos los clientes del vehículo
         evento = {
             "tipo": "MOVIMIENTO_INDIVIDUAL",
             "id_vehiculo": id_vehiculo,
-            "id_comando": id_comando,
+            "id_comando": real_id_comando,
             "comando": comando_valido["nombre"],
             "codigo": comando_valido["codigo"],
-            "origen": origen,
-            "timestamp": datetime.now().isoformat()
+            "origen": origen_seguro,
+            "timestamp": datetime.now().isoformat(),
         }
         await ws_manager.emitir_a_vehiculo(id_vehiculo, evento)
         return {"resultado": "OK", "evento": evento}
@@ -63,20 +64,17 @@ class VehiculoService:
             if not movimientos:
                 return
 
-            # Evento Inicio
             await ws_manager.emitir_a_vehiculo(id_vehiculo, {
                 "tipo": "DEMO_INICIO",
                 "id_vehiculo": id_vehiculo,
                 "id_demo": id_demo,
                 "total_movimientos": len(movimientos),
-                "timestamp": datetime.now().isoformat()
+                "timestamp": datetime.now().isoformat(),
             })
 
             for mov in movimientos:
-                # 1. Actualizar estado (pero NUNCA registrar historial)
                 self.repo.sp_actualizar_estado(id_vehiculo, mov["id_comando"], True)
 
-                # 2. Emitir evento del movimiento
                 await ws_manager.emitir_a_vehiculo(id_vehiculo, {
                     "tipo": "DEMO_MOVIMIENTO",
                     "orden": mov["orden"],
@@ -85,26 +83,31 @@ class VehiculoService:
                     "codigo": mov["codigo"],
                     "duracion_ms": mov["duracion_ms"],
                     "pausa_ms": mov["pausa_ms"],
-                    "timestamp": datetime.now().isoformat()
+                    "timestamp": datetime.now().isoformat(),
                 })
 
-                # 3. Esperar duración y pausa de forma asíncrona (no bloqueante)
                 await asyncio.sleep(mov["duracion_ms"] / 1000.0)
                 if mov["pausa_ms"] > 0:
                     await asyncio.sleep(mov["pausa_ms"] / 1000.0)
 
-            # Evento Fin
             await ws_manager.emitir_a_vehiculo(id_vehiculo, {
                 "tipo": "DEMO_FIN",
                 "id_vehiculo": id_vehiculo,
                 "id_demo": id_demo,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": datetime.now().isoformat(),
             })
         except asyncio.CancelledError:
             await ws_manager.emitir_a_vehiculo(id_vehiculo, {
                 "tipo": "DEMO_CANCELADA",
                 "id_vehiculo": id_vehiculo,
-                "timestamp": datetime.now().isoformat()
+                "timestamp": datetime.now().isoformat(),
+            })
+        except Exception as err:
+            await ws_manager.emitir_a_vehiculo(id_vehiculo, {
+                "tipo": "ERROR_RDS",
+                "id_vehiculo": id_vehiculo,
+                "detalle": f"Error ejecutando DEMO: {str(err)}",
+                "timestamp": datetime.now().isoformat(),
             })
         finally:
             self.demos_en_ejecucion.pop(id_vehiculo, None)
@@ -123,5 +126,6 @@ class VehiculoService:
             raise HTTPException(status_code=400, detail="No hay ninguna DEMO activa para este vehículo")
         tarea.cancel()
         return {"mensaje": "DEMO cancelada"}
+
 
 vehiculo_service = VehiculoService()
